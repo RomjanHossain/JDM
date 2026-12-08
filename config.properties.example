@@ -1,0 +1,20 @@
+# JDM settings example. Copy to ~/.local/share/jdm/config.properties
+# or pass --config=/path/to/file when starting the manager.
+
+# Where finished files are written.
+download-dir=/home/user/Downloads/jdm
+
+# Maximum number of downloads transferring at once (1-32).
+max-concurrent=3
+
+# Retries for transient network / 5xx / 429 failures (0-20).
+max-retries=3
+
+# Per-request timeout in seconds (1-600).
+timeout-seconds=30
+
+# Global bandwidth cap in KB/s. 0 means unlimited.
+speed-limit-kbps=0
+
+# Display theme name (reserved for future palettes).
+theme=aurora
