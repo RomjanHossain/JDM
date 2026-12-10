@@ -1,131 +1,202 @@
-
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.file.Path;
-import java.time.Instant;
-import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
-/** One download: identity, target, state, counters and cooperative stop flags. */
+/**
+ * One download and its live state.
+ *
+ * <p>The worker thread writes the counters and flags; the UI thread reads
+ * them. AtomicLong makes the byte counter safe, volatile makes the rest
+ * visible across threads. The UI only ever reads immutable {@link View}s.
+ */
 public final class DownloadTask {
-  private final int id;
-  private final URI url;
-  private final String filename;
-  private final Path target;
-  private final Path partial;
-  private final Optional<String> checksum;
-  private final Instant created = Instant.now();
 
-  private final AtomicReference<DownloadState> state = new AtomicReference<>(DownloadState.QUEUED);
-  private final AtomicLong bytes = new AtomicLong();
-  private final AtomicInteger attempts = new AtomicInteger();
-  private final AtomicBoolean scheduled = new AtomicBoolean();
-  private final SpeedTracker tracker = new SpeedTracker();
-
-  private volatile long totalBytes = -1;
-  private volatile double speed;
-  private volatile String error;
-  private volatile String etag;
-  private volatile String lastModified;
-  private volatile String contentType;
-  private volatile boolean ranges;
-  private volatile boolean pauseRequested;
-  private volatile boolean cancelRequested;
-  private volatile boolean shutdownRequested;
-  private volatile boolean deleteOnCancel;
-  private volatile InputStream activeStream;
-  private volatile Instant finishedAt;
-
-  public DownloadTask(int id, URI url, String filename, FileStore store, Optional<String> checksum) {
-    this.id = id;
-    this.url = url;
-    this.filename = filename;
-    this.target = store.target(filename);
-    this.partial = store.partial(filename);
-    this.checksum = checksum == null ? Optional.empty() : checksum;
-  }
-
-  public int id() { return id; }
-  public URI url() { return url; }
-  public String filename() { return filename; }
-  public Path target() { return target; }
-  public Path partial() { return partial; }
-  public Optional<String> checksum() { return checksum; }
-  public Instant created() { return created; }
-  public Instant finishedAt() { return finishedAt; }
-
-  public DownloadState state() { return state.get(); }
-  public void state(DownloadState value) { state.set(value); }
-
-  public long bytes() { return bytes.get(); }
-  public void bytes(long value) { bytes.set(value); }
-
-  public long totalBytes() { return totalBytes; }
-  public void totalBytes(long value) { this.totalBytes = value; }
-
-  public double speed() { return speed; }
-  public void speed(double value) { this.speed = value; }
-
-  public String error() { return error; }
-  public void error(String value) { this.error = value; }
-
-  public String etag() { return etag; }
-  public String lastModified() { return lastModified; }
-  public String contentType() { return contentType; }
-  public boolean ranges() { return ranges; }
-
-  public AtomicInteger attempts() { return attempts; }
-  public AtomicBoolean scheduled() { return scheduled; }
-  public SpeedTracker tracker() { return tracker; }
-
-  public boolean pauseRequested() { return pauseRequested; }
-  public boolean cancelRequested() { return cancelRequested; }
-  public boolean shutdownRequested() { return shutdownRequested; }
-  public boolean deleteOnCancel() { return deleteOnCancel; }
-
-  public void updateMetadata(long total, String etag, String lastModified, String contentType, boolean ranges) {
-    if (total > 0) this.totalBytes = total;
-    this.etag = etag;
-    this.lastModified = lastModified;
-    this.contentType = contentType;
-    this.ranges = ranges;
-  }
-
-  public void requestPause() { this.pauseRequested = true; }
-  public void requestCancel(boolean deletePartial) {
-    this.cancelRequested = true;
-    this.deleteOnCancel = deletePartial;
-  }
-  public void requestShutdown() { this.shutdownRequested = true; }
-
-  public void clearFlags() {
-    this.pauseRequested = false;
-    this.cancelRequested = false;
-    this.shutdownRequested = false;
-  }
-
-  public void stream(InputStream stream) { this.activeStream = stream; }
-
-  /** Closing the stream unblocks a worker that is stuck in InputStream.read(). */
-  public void closeStream() {
-    InputStream stream = this.activeStream;
-    if (stream != null) {
-      try {
-        stream.close();
-      } catch (IOException ignored) {
-        // The worker will notice the flag on its next loop iteration.
-      }
+    /** Immutable snapshot for the renderer, so no lock is held while drawing. */
+    public record View(int id, String filename, DownloadState state, long bytes,
+            long total, double speed, String error) {
     }
-  }
 
-  public void markFinished() { this.finishedAt = Instant.now(); }
+    private final int id;
+    private final URI url;
+    private final String filename;
+    private final Path target;
+    private final Path partial;
 
-  public TaskView view() {
-    return new TaskView(id, filename, state.get(), bytes.get(), totalBytes, speed,
-        error, target.toString(), created, attempts.get());
-  }
+    private volatile DownloadState state = DownloadState.QUEUED;
+    private final AtomicLong bytes = new AtomicLong();
+    private final AtomicBoolean scheduled = new AtomicBoolean();
+    private volatile long total = -1;
+    private volatile double speed;
+    private volatile String error = "";
+    private volatile int attempts;
+    private volatile String etag;
+    private volatile String lastModified;
+
+    private volatile boolean pauseRequested;
+    private volatile boolean cancelRequested;
+    private volatile boolean deleteOnCancel;
+    private volatile InputStream stream;
+
+    private long speedBytes;
+    private long speedNanos = System.nanoTime();
+
+    public DownloadTask(int id, URI url, String filename, FileStore store) {
+        this.id = id;
+        this.url = url;
+        this.filename = filename;
+        this.target = store.target(filename);
+        this.partial = store.partial(filename);
+    }
+
+    public int id() {
+        return id;
+    }
+
+    public URI url() {
+        return url;
+    }
+
+    public String filename() {
+        return filename;
+    }
+
+    public Path target() {
+        return target;
+    }
+
+    public Path partial() {
+        return partial;
+    }
+
+    public DownloadState state() {
+        return state;
+    }
+
+    public void state(DownloadState value) {
+        state = value;
+    }
+
+    public long bytes() {
+        return bytes.get();
+    }
+
+    public void bytes(long value) {
+        bytes.set(value);
+        speedBytes = value;
+        speedNanos = System.nanoTime();
+    }
+
+    public long total() {
+        return total;
+    }
+
+    public void total(long value) {
+        total = value;
+    }
+
+    public double speed() {
+        return speed;
+    }
+
+    public String error() {
+        return error;
+    }
+
+    public void error(String value) {
+        error = value == null ? "" : value;
+    }
+
+    public int attempts() {
+        return attempts;
+    }
+
+    public void attempt() {
+        attempts++;
+    }
+
+    public void resetAttempts() {
+        attempts = 0;
+    }
+
+    public String etag() {
+        return etag;
+    }
+
+    public String lastModified() {
+        return lastModified;
+    }
+
+    public void validators(String etag, String lastModified) {
+        this.etag = etag;
+        this.lastModified = lastModified;
+    }
+
+    /** True only for the caller that gets to run this task. */
+    public boolean begin() {
+        return scheduled.compareAndSet(false, true);
+    }
+
+    public void end() {
+        scheduled.set(false);
+    }
+
+    public boolean pauseRequested() {
+        return pauseRequested;
+    }
+
+    public boolean cancelRequested() {
+        return cancelRequested;
+    }
+
+    public boolean deleteOnCancel() {
+        return deleteOnCancel;
+    }
+
+    public void requestPause() {
+        pauseRequested = true;
+    }
+
+    public void requestCancel(boolean deletePartial) {
+        cancelRequested = true;
+        deleteOnCancel = deletePartial;
+    }
+
+    public void clearFlags() {
+        pauseRequested = false;
+        cancelRequested = false;
+    }
+
+    /** Add a chunk and refresh the speed estimate at most twice a second. */
+    public void addBytes(long chunk) {
+        long done = bytes.addAndGet(chunk);
+        long now = System.nanoTime();
+        if (now - speedNanos >= 500_000_000L) {
+            speed = (done - speedBytes) * 1_000_000_000.0 / (now - speedNanos);
+            speedBytes = done;
+            speedNanos = now;
+        }
+    }
+
+    public void stream(InputStream value) {
+        stream = value;
+    }
+
+    /** Closing the stream unblocks a worker that is stuck in read(). */
+    public void closeStream() {
+        InputStream current = stream;
+        if (current != null) {
+            try {
+                current.close();
+            } catch (IOException ignored) {
+                // The worker notices the flag on its next loop.
+            }
+        }
+    }
+
+    public View view() {
+        return new View(id, filename, state, bytes.get(), total, speed, error);
+    }
 }

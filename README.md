@@ -1,16 +1,14 @@
-# JDM — Java Download Manager
+# JDM - Java Download Manager (simple edition)
 
-A **terminal download manager written in Java**, built from the project proposal in
-`Project_Proposal.md`. It queues HTTP/HTTPS downloads, runs them concurrently,
-supports pause/resume with HTTP Range requests, verifies SHA-256 checksums, and
-keeps its state between runs. Unfinished downloads are restored to the list when
-you reopen the app.
+A terminal download manager written in plain Java: queue HTTP/HTTPS downloads,
+run a few at once, pause and resume them, cancel or remove them, and keep the
+queue after a restart.
 
-The interface is deliberately simple: a plain list of downloads, one selected row,
-and a few single-key shortcuts. No spinners, no shimmer, no dashboard.
+This branch is the **small, explainable** version of the project. It keeps the
+features you actually use and removes the rest, so one person can read the whole
+source and explain every class. The full version is on the `master` branch.
 
-No external libraries. No Maven/Gradle. No `wget`/`curl`. Just the JDK, in one flat
-folder with no packages.
+No external libraries. No Maven. No Gradle. Just the JDK.
 
 ---
 
@@ -18,8 +16,8 @@ folder with no packages.
 
 | Requirement | Notes |
 |---|---|
-| JDK 21 or newer | Built and tested with OpenJDK 27 |
-| A real terminal | Needed for single-key input; piping input falls back to line commands |
+| JDK 21 or newer | `java -version` |
+| A terminal | Single-key input; piped input falls back to line commands |
 
 ---
 
@@ -31,8 +29,7 @@ From this folder:
 java Main.java
 ```
 
-That's it — Java compiles the sources automatically. `scripts/run.sh` is just a
-wrapper if you prefer it. Optional JAR build: `bash scripts/build.sh`.
+Optional JAR build: `bash scripts/build.sh` (creates `out/jdm.jar`).
 
 ### Options
 
@@ -40,8 +37,8 @@ wrapper if you prefer it. Optional JAR build: `bash scripts/build.sh`.
 |---|---|
 | `--home=DIR` | State directory (default `~/.local/share/jdm`) |
 | `--download-dir=DIR` | Where finished files are written |
-| `--config=FILE` | Config file (default `<home>/config.properties`) |
-| `--script=FILE` | Run commands from a file (demo / automation) |
+| `--config=FILE` | Settings file (default `<home>/config.properties`) |
+| `--script=FILE` | Run commands from a file |
 | `--delay=MS` | Pause between scripted commands |
 | `--help`, `--version` | Info |
 
@@ -51,160 +48,174 @@ wrapper if you prefer it. Optional JAR build: `bash scripts/build.sh`.
 
 | Key | Action |
 |---|---|
-| `a` | Add a link — type a URL, press Enter (Esc cancels) |
-| `j` / `↓` | Move selection down |
-| `k` / `↑` | Move selection up |
-| `g` / `G` | First / last download |
+| `a` | Add a link (type the URL, press Enter, Esc cancels) |
+| `j` / `k` or `↓` / `↑` | Move the selection |
 | `Enter` | Start or resume the selected download |
-| `p` | Pause the selected download |
-| `x` | Cancel the selected download (keeps the `.part` file) |
-| `d` | Remove the selected entry |
-| `?` | Show the key list again |
-| `q` | Quit cleanly |
+| `p` | Pause |
+| `x` | Cancel (keeps the partial file) |
+| `d` | Remove the entry |
+| `q` | Quit |
 
-The screen looks like this:
+The screen is a plain list with one selected row (`>`), a one-line message and
+a key legend. It refreshes every 250 ms while something is downloading.
 
-```text
-JDM - Java Download Manager
-
-    ID  FILE                 SIZE      PROGRESS       SPEED      STATE
-  > 1  archive.zip           24.8 MB   [#####---] 50% 2.1 MB/s   DOWNLOADING
-    2  video.mp4             --        [--------]  0% 0 B/s      QUEUED
-
-  Added #2: video.mp4 (unknown size)
-
-  a add   enter start/resume   p pause   x cancel   d remove   j/k or up/down move   q quit
-```
-
-`>` marks the selected row. The last action or error is shown as a one-line message.
-The list is refreshed automatically while downloads run.
-
-If input is piped instead of coming from a terminal, the program falls back to a
-simple line-based command prompt.
+If input is piped instead of coming from a terminal, JDM reads one command per
+line instead.
 
 ---
 
-## Script commands
-
-These are the same operations, available to scripts (and to the demo):
+## Commands
 
 | Command | Description |
 |---|---|
-| `add <url> [--name FILE] [--checksum SHA256]` | Queue a download. |
-| `list` | Show all downloads. |
-| `start <id\|all>` / `resume <id\|all>` | Start or resume. |
-| `pause <id\|all>` | Pause. |
-| `cancel <id\|all> [--delete]` | Cancel; `--delete` also removes the partial file. |
-| `remove <id>` | Remove an entry. |
-| `status <id>` / `history [N]` | Details / recent events. |
-| `config [key] [value]` | Show or change settings. |
-| `help` / `clear` / `quit` | Help, clear, exit. |
+| `add <url> [--name FILE]` | Queue a download |
+| `list` | Show all downloads |
+| `start <id\|all>` / `resume <id\|all>` | Start or resume |
+| `pause <id\|all>` | Pause |
+| `cancel <id\|all> [--delete]` | Cancel; `--delete` also removes the `.part` |
+| `remove <id>` | Remove an entry |
+| `status <id>` | Details for one download |
+| `help` / `clear` / `quit` | Help, clear screen, exit |
 
-Blank lines and `#` comments are ignored. Flags also accept `-n`, `-c`, `-d`.
+Blank lines and lines starting with `#` are ignored. Quoted names keep their
+spaces: `add http://x/my file.bin --name "my file.bin"`.
 
 ---
 
-## Configuration
+## Settings
 
-Settings live at `~/.local/share/jdm/config.properties` (see
-`config.properties.example`). Change them at runtime with `config <key> <value>`:
+`~/.local/share/jdm/config.properties` (created with the defaults on first run):
 
 | Key | Default | Meaning |
 |---|---|---|
 | `download-dir` | `~/Downloads/jdm` | Finished-file destination |
-| `max-concurrent` | `3` | Simultaneous transfers (1–32) |
-| `max-retries` | `3` | Retries for transient failures |
+| `max-concurrent` | `2` | Simultaneous transfers (1-8) |
+| `max-retries` | `2` | Retries for transient failures |
 | `timeout-seconds` | `30` | Per-request timeout |
-| `speed-limit-kbps` | `0` | Global bandwidth cap; `0` = unlimited |
-| `theme` | `aurora` | Reserved for future palettes |
-
-`max-concurrent` is applied when the manager starts; other values take effect
-immediately.
 
 ---
 
-## Resume and integrity
-
-* On startup, JDM scans the `.meta` sidecars and restores every unfinished download
-  with its original id, state and byte offset — quitting does not lose your queue.
-* Bytes are streamed into `file.bin.part` in 64 KB chunks — large files never enter memory.
-* A `file.bin.meta` sidecar stores the URL, byte offset, ETag/Last-Modified,
-  expected size, timestamps and optional checksum.
-* Resume sends `Range: bytes=N-` plus `If-Range` with the saved validator. If the
-  resource changed, or the server ignores the range, the download restarts from zero.
-* For `206 Partial Content` the **Content-Range total** is authoritative.
-* Only after a clean transfer (and optional SHA-256 check) is the `.part` atomically
-  renamed to its final name. Filename collisions become `file-1.ext`, `file-2.ext`, ….
-
----
-
-## Demo (works offline)
-
-```bash
-bash demo.sh
-```
-
-It starts a local HTTP server (slow endpoint, range support, redirect, 404, 500),
-feeds real script commands into JDM, waits for the downloads to finish and shuts
-down. No internet connection required; everything goes into a temporary folder.
-
----
-
-## Tests
-
-```bash
-java TestRunner.java
-```
-
-22 checks pass: formatting, sanitisation, URL validation, range parsing, retry
-backoff, SHA-256, command parsing, config/resume persistence, HTTP probing, full
-download, range download, status classification, `.part` resume + checksum, full
-manager lifecycle, restore-after-restart, resume after an offset mismatch,
-remove-not-resurrected, unique name reservation, no-overwrite finalisation,
-locale independence, and the concurrency limit. Integration tests use the JDK's
-`HttpServer`, so they are offline and dependency-free.
-
----
-
-## Project layout (flat, no packages)
+## How it works
 
 ```text
-Main.java                  entry point (java Main.java)
-TerminalUI.java            simple keyboard UI
-Command.java / CommandParser.java
-DownloadManager.java / DownloadTask.java / DownloadQueue.java
-DownloadState.java / RetryPolicy.java / SpeedTracker.java / TaskView.java
-DownloadClient.java / JdkDownloadClient.java / DownloadMetadata.java
-DownloadRequest.java / DownloadResponse.java / RangeSupport.java
-FileStore.java / ResumeState.java / ChecksumVerifier.java
-TransferAbortedException.java
-Config.java / ConfigRepository.java / HistoryEntry.java / HistoryRepository.java
-ByteFormatter.java / FilenameSanitizer.java / UrlValidator.java / RateLimiter.java
-DownloadException.java and the other domain exceptions
-DemoServer.java / ExpectedChecksum.java / TestRunner.java
-demo.sh                    offline scripted demo
-scripts/build.sh           optional JAR build
-scripts/run.sh             wrapper for java Main.java
-config.properties.example
-README.md / DOCUMENTATION.md / Project_Proposal.md
+                 Command
+                   ▲
+Main ── TerminalUI ─┴─ CommandParser
+  │          │
+  │          ▼
+  │     DownloadManager ──────► HttpDownloadClient ──► HTTP / HTTPS
+  │          │
+  │          ├──────────────► FileStore ──► name.part / name.meta / name
+  │          └──────────────► DownloadTask + DownloadState
+  │
+  └──► Config ──► config.properties
 ```
+
+The UI never opens a socket or a file. The manager never prints. The HTTP
+client knows nothing about the queue. That separation is what makes each class
+testable on its own.
+
+### The life of one download
+
+1. **add**: probe the URL for name and size, reserve a filename, create a
+   `DownloadTask`, write its `.meta` sidecar, put it in the queue.
+2. **start**: submit the task to a fixed thread pool of `max-concurrent` workers.
+3. **run**: probe again, decide the resume offset, open the response (with
+   `Range` + `If-Range` when resuming), stream bytes into `.part`, save progress
+   to `.meta` about once a second.
+4. **finish**: check the size, atomically move `.part` to the final name, delete
+   `.meta`.
+5. **pause / cancel**: set a flag and close the stream - the blocked `read()`
+   wakes up, the worker unwinds cleanly and keeps the partial file.
+6. **retry**: a retryable error moves the task to RETRYING, waits, and tries
+   again (up to `max-retries`).
+7. **shutdown / restart**: active tasks are paused and their sidecars saved.
+   On the next start, `restore()` rebuilds the queue from the `.meta` files.
+
+### Why `.part` + `.meta` + final name?
+
+The final name is a promise: if it exists, the bytes are complete. Writing
+straight to the final name would break that promise the first time a download
+was interrupted.
+
+The `.meta` sidecar stores the URL, byte offset, ETag / Last-Modified, expected
+size and state. A resume is only allowed when the server still reports the same
+resource; otherwise JDM starts over instead of silently merging two versions
+of a file.
 
 ---
 
-## Troubleshooting
+## Files
 
-| Symptom | Fix |
+| File | Responsibility |
 |---|---|
-| Arrow keys print `^[[A` instead of moving | You are not in a real terminal; use a normal terminal emulator |
-| Input is echoed twice | Restart the program; raw mode is restored on exit |
-| Downloads land in `~/Downloads/jdm` | Set `config download-dir <path>` or `--download-dir=` |
-| A server refuses resume | Expected: JDM restarts from zero |
-| Unknown size shows `--` | The server omitted `Content-Length` (chunked transfer) |
+| `Main.java` | Options, config bootstrapping, wiring, shutdown hook |
+| `TerminalUI.java` | Keyboard UI, drawing, command dispatch, line-mode fallback |
+| `Command.java` / `CommandParser.java` | Parsed command + quote-aware tokenizer |
+| `DownloadManager.java` | Queue, worker pool, resume decisions, retries, restore |
+| `DownloadTask.java` / `DownloadState.java` | One download's state, counters and flags |
+| `HttpDownloadClient.java` | The only HTTP code: probe, GET, Range, 206 checks |
+| `FileStore.java` | `.part` / `.meta` / final file, transfer loop, resume record |
+| `Config.java` | Settings and their properties file |
+| `Util.java` | Byte formatting, URL validation, safe filenames |
+| `DownloadException.java` | One domain exception with a retryable flag |
+| `DemoServer.java` | Local HTTP server for the demo and tests |
+| `TestRunner.java` | Offline checks (no JUnit needed) |
+| `demo.sh`, `scripts/` | Scripted demo, optional JAR build, launcher |
+
+---
+
+## Tests and demo
+
+```bash
+java TestRunner.java    # 10 checks: units, HTTP, resume, manager, restart
+bash demo.sh            # offline, scripted, no internet needed
+bash scripts/build.sh   # optional: out/jdm.jar
+```
+
+The tests use the JDK's own `HttpServer` through `DemoServer`, so they need no
+internet and no test framework.
+
+---
+
+## Course topics in this project
+
+| Topic | Where it appears |
+|---|---|
+| Collections | `ConcurrentHashMap` of tasks, `List` snapshots, `Set` of reserved names |
+| Exception handling | `DownloadException`, checked `IOException`, try/catch/finally, retryable errors |
+| File I/O | `Path`/`Files`, `SeekableByteChannel`, atomic move, `Properties` sidecars |
+| Multithreading | Fixed thread pool, worker threads, `volatile`, `AtomicLong`, blocking on the stream |
+| String handling | Tokenizer, regex validation/sanitizing, `String.format` tables |
+| Packages | Deliberately the default package so `java Main.java` runs with no build tool |
+
+---
+
+## What is different from the full version
+
+Removed to keep this version small (all still available on `master`):
+
+- bandwidth limiting (`RateLimiter`)
+- persistent history (`HistoryRepository`)
+- SHA-256 checksum verification
+- runtime `config` command and theme
+- virtual threads plus a `Semaphore` (replaced by a fixed thread pool)
+- sealed command types and pattern matching (replaced by an enum + record)
+- separate `DownloadClient`, `DownloadQueue`, `TaskView`, `SpeedTracker`,
+  `RetryPolicy` classes and the exception subclasses
+- the full test suite and documentation set
+
+What remains is the complete user-facing tool: add, queue, concurrent downloads,
+pause, resume, cancel, remove, status, resume across restarts, keyboard UI,
+script mode, a demo server and offline tests.
 
 ---
 
 ## Limitations
 
-Out of scope by design: GUI, BitTorrent/FTP/SFTP, browser integration, complex
-login flows, media streaming, and external download engines. Basic authentication
-and custom headers are left as future extensions.
+- One connection per download (no segmented downloads).
+- No authentication or proxy support.
+- No BitTorrent, FTP or browser integration.
+- `max-concurrent` takes effect at startup.
+- Single-key input uses `stty`, so it is Unix-oriented; other terminals fall
+  back to line mode.

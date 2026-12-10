@@ -1,30 +1,33 @@
-
-/** Base domain exception. Carries context so the UI can print useful errors. */
+/**
+ * One exception type for every download problem: bad URL, network error,
+ * HTTP error, disk error. {@code retryable} tells the manager what to do next.
+ */
 public class DownloadException extends Exception {
-  private final String url;
-  private final String detail;
+    private static final long serialVersionUID = 1L;
 
-  public DownloadException(String message) {
-    this(message, null, null, null);
-  }
+    private final String url;
+    private final boolean retryable;
 
-  public DownloadException(String message, Throwable cause) {
-    this(message, null, null, cause);
-  }
+    public DownloadException(String message) {
+        this(message, null, false, null);
+    }
 
-  public DownloadException(String message, String url, String detail, Throwable cause) {
-    super(message, cause);
-    this.url = url;
-    this.detail = detail;
-  }
+    public DownloadException(String message, String url, boolean retryable, Throwable cause) {
+        super(message, cause);
+        this.url = url;
+        this.retryable = retryable;
+    }
 
-  public String url() { return url; }
-  public String detail() { return detail; }
+    public String url() {
+        return url;
+    }
 
-  public String context() {
-    StringBuilder sb = new StringBuilder(getMessage());
-    if (url != null) sb.append(" [url=").append(url).append(']');
-    if (detail != null) sb.append(" [").append(detail).append(']');
-    return sb.toString();
-  }
+    public boolean retryable() {
+        return retryable;
+    }
+
+    /** The message plus the URL, ready to show in the UI. */
+    public String context() {
+        return url == null ? getMessage() : getMessage() + " [url=" + url + "]";
+    }
 }

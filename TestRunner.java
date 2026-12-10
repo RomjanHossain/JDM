@@ -1,522 +1,272 @@
-
 import java.io.ByteArrayInputStream;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.security.MessageDigest;
 import java.time.Duration;
-import java.time.Instant;
 import java.util.Comparator;
-import java.util.Locale;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 
-/** Dependency-free test runner: unit + HTTP integration + manager lifecycle. */
+/** Dependency-free checks: units, HTTP, the file store and the manager lifecycle. */
 public final class TestRunner {
-  private static int passed;
-  private static int failed;
+    private static int passed;
+    private static int failed;
 
-  @FunctionalInterface
-  private interface Case {
-    void run() throws Exception;
-  }
-
-  public static void main(String[] args) throws Exception {
-    Path temp = Files.createTempDirectory("jdm-test");
-    try {
-      final Path dir = temp;
-      run("ByteFormatter", () -> testBytes());
-      run("FilenameSanitizer", () -> testSanitizer());
-      run("UrlValidator", () -> testUrl());
-      run("RangeSupport", () -> testRange());
-      run("RetryPolicy", () -> testRetry());
-      run("ChecksumVerifier", () -> testChecksum(dir));
-      run("CommandParser", () -> testParser());
-    run("Locale independence", () -> testLocale());
-      run("Config persistence", () -> testConfig(dir));
-      run("ResumeState round-trip", () -> testResumeState());
-
-      int port = DemoServer.start(0);
-      try {
-        String base = "http://127.0.0.1:" + port;
-        run("HTTP probe", () -> testProbe(base));
-        run("HTTP full download", () -> testFullDownload(base));
-        run("HTTP range download", () -> testRangeDownload(base));
-        run("HTTP error classification", () -> testErrors(base));
-        run("FileStore resume + checksum", () -> testResume(base, dir));
-        run("Manager end-to-end", () -> testManager(base, dir));
-        run("Restart persistence", () -> testRestart(base, dir));
-        run("Resume offset mismatch", () -> testResumeGap(base, dir));
-        run("Remove persists", () -> testRemovePersists(base, dir));
-        run("Name reservation", () -> testNameReservation(base, dir));
-        run("Finalize no overwrite", () -> testFinalizeNoOverwrite(dir));
-        run("Concurrency limit", () -> testConcurrency(base, dir));
-      } finally {
-        DemoServer.stop();
-      }
-    } finally {
-      try (Stream<Path> paths = Files.walk(temp)) {
-        paths.sorted(Comparator.reverseOrder()).forEach(p -> {
-          try {
-            Files.deleteIfExists(p);
-          } catch (Exception ignored) {
-            // best effort cleanup
-          }
-        });
-      }
+    @FunctionalInterface
+    interface Case {
+        void run() throws Exception;
     }
 
-    System.out.println();
-    System.out.println(passed + " passed, " + failed + " failed");
-    if (failed > 0) System.exit(1);
-  }
+    public static void main(String[] args) throws Exception {
+        Path temp = Files.createTempDirectory("jdm-test");
+        try {
+            run("Byte formatting", TestRunner::testBytes);
+            run("URL validation", TestRunner::testUrl);
+            run("Safe filenames", TestRunner::testNames);
+            run("Command parsing", TestRunner::testParser);
+            run("File store round trip", () -> testStore(temp));
 
-  private static void run(String name, Case test) {
-    try {
-      test.run();
-      passed++;
-      System.out.println("PASS  " + name);
-    } catch (Throwable t) {
-      failed++;
-      System.out.println("FAIL  " + name + ": " + t);
-      t.printStackTrace(System.out);
-    }
-  }
-
-  private static void testBytes() {
-    eq(ByteFormatter.bytes(0), "0 B");
-    eq(ByteFormatter.bytes(1536), "1.5 KB");
-    eq(ByteFormatter.bytes(-1), "--");
-    eq(ByteFormatter.speed(1572864), "1.5 MB/s");
-    eq(ByteFormatter.eta(100, 10), "00:00:10");
-    eq(ByteFormatter.eta(100, 0), "--:--:--");
-  }
-
-  private static void testSanitizer() {
-    eq(FilenameSanitizer.sanitize("../../etc/passwd"), "passwd");
-    eq(FilenameSanitizer.sanitize("a<b>c:d"), "a_b_c_d");
-    eq(FilenameSanitizer.sanitize("CON"), "_CON");
-    eq(FilenameSanitizer.sanitize("nul.txt"), "_nul.txt");
-    eq(FilenameSanitizer.sanitize("com1"), "_com1");
-    eq(FilenameSanitizer.sanitize("console.txt"), "console.txt");
-    eq(FilenameSanitizer.fromContentDisposition("attachment; filename=\"my file.zip\"").orElse(""),
-        "my file.zip");
-    eq(FilenameSanitizer.fromContentDisposition("attachment; filename*=UTF-8''caf%C3%A9.zip").orElse(""),
-        "café.zip");
-  }
-
-  private static void testUrl() {
-    check(UrlValidator.isValid("https://example.com/a?b=1"), "valid https URL rejected");
-    check(!UrlValidator.isValid("ftp://example.com"), "ftp should be rejected");
-    check(!UrlValidator.isValid("hello world"), "whitespace URL should be rejected");
-  }
-
-  private static void testRange() {
-    eq(RangeSupport.startOf("bytes 100-199/200"), 100L);
-    eq(RangeSupport.endOf("bytes 100-199/200"), 199L);
-    eq(RangeSupport.totalOf("bytes 100-199/*"), -1L);
-    // Hostile Content-Range values must not throw.
-    eq(RangeSupport.startOf("bytes 99999999999999999999999-5/10"), -1L);
-    eq(RangeSupport.endOf("bytes 0-99999999999999999999999/10"), -1L);
-    eq(RangeSupport.startOf("garbage"), -1L);
-    DownloadMetadata metadata = new DownloadMetadata("f", 10, "x", true, "\"v1\"", "date");
-    check(RangeSupport.resumable(metadata), "ranges should be detected");
-    check(RangeSupport.sameResource(metadata, "\"v1\"", null), "matching ETag should validate");
-    check(!RangeSupport.sameResource(metadata, "\"v2\"", null), "changed ETag must invalidate resume");
-    DownloadMetadata unvalidated = new DownloadMetadata("f", 10, "x", true, null, null);
-    check(!RangeSupport.sameResource(unvalidated, null, null),
-        "no validator on either side must restart, not merge");
-    check(RangeSupport.strongEtag("W/\"weak\"") == null, "weak ETag is not a strong validator");
-    check(!RangeSupport.sameResource(metadata, "W/\"v1\"", null), "weak ETag cannot validate a range");
-  }
-
-  private static void testRetry() {
-    RetryPolicy policy = new RetryPolicy(3, 1000, 2.0, 30_000);
-    long delay = policy.delayFor(1).orElseThrow();
-    check(delay >= 800 && delay <= 1200, "jittered first delay: " + delay);
-    check(policy.delayFor(4).isEmpty(), "attempt 4 must be refused");
-  }
-
-  private static void testChecksum(Path dir) throws Exception {
-    Path file = dir.resolve("sum.bin");
-    Files.write(file, new byte[]{1, 2, 3, 4});
-    String sum = ChecksumVerifier.sha256(file);
-    check(ChecksumVerifier.verify(file, sum).matches(), "matching checksum");
-    check(!ChecksumVerifier.verify(file, "00".repeat(32)).matches(), "mismatching checksum");
-  }
-
-  private static void testParser() {
-    CommandParser parser = new CommandParser();
-    Command.Add add = (Command.Add) parser.parse("add https://example.com/x --checksum abc --name y");
-    eq(add.checksum().orElse(""), "abc");
-    eq(add.name().orElse(""), "y");
-    Command.Pause pause = (Command.Pause) parser.parse("pause all");
-    check(pause.target() instanceof Command.Target.All, "pause all target");
-    Command.Cancel cancel = (Command.Cancel) parser.parse("cancel 2 --delete");
-    eq(((Command.Target.One) cancel.target()).id(), 2);
-    check(cancel.deletePartial(), "--delete flag");
-    check(parser.parse("# a comment") == null, "comments ignored");
-    check(parser.parse("bogus") instanceof Command.Unknown, "unknown command");
-    eq(((Command.History) parser.parse("history --limit 5")).limit(), 5);
-    eq(((Command.History) parser.parse("history --limit=7")).limit(), 7);
-    eq(((Command.History) parser.parse("history")).limit(), 10);
-    check(parser.parse("history --limit") instanceof Command.Unknown, "missing limit value");
-  }
-
-  /** Case folding must not depend on the default locale (Turkish 'ı'). */
-  private static void testLocale() {
-    Locale saved = Locale.getDefault();
-    try {
-      Locale.setDefault(Locale.forLanguageTag("tr-TR"));
-      CommandParser parser = new CommandParser();
-      check(parser.parse("LIST") instanceof Command.ListDownloads, "LIST must parse under tr-TR");
-      Config config = new Config();
-      check(config.set("TIMEOUT-SECONDS", "5"), "config key must fold under tr-TR");
-      eq(config.timeoutSeconds(), 5);
-    } finally {
-      Locale.setDefault(saved);
-    }
-  }
-
-  private static void testConfig(Path dir) throws Exception {
-    Config config = new Config();
-    config.maxConcurrent(7);
-    config.set("speed-limit-kbps", "500");
-    eq(config.maxConcurrent(), 7);
-    eq(config.speedLimitBytes(), 500L * 1024);
-
-    Path file = dir.resolve("config.properties");
-    ConfigRepository repository = new ConfigRepository(file);
-    repository.config().maxConcurrent(4);
-    repository.save();
-    eq(new ConfigRepository(file).load().maxConcurrent(), 4);
-  }
-
-  private static void testResumeState() {
-    ResumeState state = new ResumeState("http://x/f", "/t/f", "/t/f.part", 100,
-        "etag", null, 500, "abc", Instant.now(), Instant.now());
-    Optional<ResumeState> restored = ResumeState.fromProperties(state.toProperties());
-    check(restored.isPresent(), "resume state round-trip");
-    eq(restored.get().bytesWritten(), 100L);
-    eq(restored.get().etag(), "etag");
-
-    java.util.Properties future = state.toProperties();
-    future.setProperty("version", "999");
-    check(ResumeState.fromProperties(future).isEmpty(), "unknown sidecar version must be refused");
-  }
-
-  private static void testProbe(String base) throws Exception {
-    try (JdkDownloadClient client = new JdkDownloadClient(Duration.ofSeconds(10))) {
-      DownloadMetadata meta = client.probe(URI.create(base + "/file.bin"));
-      eq(meta.filename(), "demo-package.bin");
-      eq(meta.contentLength(), DemoServer.FULL_SIZE);
-      check(meta.acceptRanges(), "Accept-Ranges not detected");
-      eq(meta.etag(), DemoServer.ETAG);
-    }
-  }
-
-  private static void testFullDownload(String base) throws Exception {
-    try (JdkDownloadClient client = new JdkDownloadClient(Duration.ofSeconds(10));
-      DownloadResponse response = client.open(new DownloadRequest(
-          URI.create(base + "/file.bin"), -1, null, Duration.ofSeconds(20)))) {
-      MessageDigest digest = MessageDigest.getInstance("SHA-256");
-      byte[] buffer = new byte[8192];
-      long total = 0;
-      int read;
-      while ((read = response.body().read(buffer)) != -1) {
-        digest.update(buffer, 0, read);
-        total += read;
-      }
-      eq(total, DemoServer.FULL_SIZE);
-      eq(hex(digest.digest()), expected(DemoServer.FULL_SIZE));
-    }
-  }
-
-  private static void testRangeDownload(String base) throws Exception {
-    try (JdkDownloadClient client = new JdkDownloadClient(Duration.ofSeconds(10));
-      DownloadResponse response = client.open(new DownloadRequest(
-          URI.create(base + "/file.bin"), 1000, DemoServer.ETAG, Duration.ofSeconds(20)))) {
-      check(response.partial(), "expected 206 Partial Content");
-      eq(RangeSupport.startOf(response.contentRange()), 1000L);
-      byte[] buffer = new byte[8192];
-      long position = 1000;
-      int read;
-      while ((read = response.body().read(buffer)) != -1) {
-        for (int i = 0; i < read; i++) {
-          if (buffer[i] != DemoServer.byteAt(position + i)) {
-            throw new AssertionError("byte mismatch at " + (position + i));
-          }
+            int port = DemoServer.start(0);
+            try {
+                String base = "http://127.0.0.1:" + port;
+                run("HTTP probe", () -> testProbe(base));
+                run("HTTP download", () -> testDownload(base, temp));
+                run("Range download", () -> testRange(base, temp));
+                run("Manager end to end", () -> testManager(base, temp));
+                run("Queue survives restart", () -> testRestart(base, temp));
+            } finally {
+                DemoServer.stop();
+            }
+        } finally {
+            cleanup(temp);
         }
-        position += read;
-      }
-      eq(position, DemoServer.FULL_SIZE);
-    }
-  }
 
-  private static void testErrors(String base) throws Exception {
-    try (JdkDownloadClient client = new JdkDownloadClient(Duration.ofSeconds(10))) {
-      try {
-        client.open(new DownloadRequest(URI.create(base + "/notfound"), -1, null, Duration.ofSeconds(10)));
-        throw new AssertionError("404 expected");
-      } catch (HttpStatusException e) {
-        eq(e.status(), 404);
-        check(!e.retryable(), "404 must not be retried");
-      }
-      try {
-        client.open(new DownloadRequest(URI.create(base + "/error"), -1, null, Duration.ofSeconds(10)));
-        throw new AssertionError("500 expected");
-      } catch (HttpStatusException e) {
-        eq(e.status(), 500);
-        check(e.retryable(), "500 should be retried");
-      }
-    }
-  }
-
-  private static void testResume(String base, Path dir) throws Exception {
-    String name = "resume.bin";
-    FileStore store = new FileStore(dir.resolve("store"));
-    byte[] head = new byte[1000];
-    for (int i = 0; i < head.length; i++) head[i] = DemoServer.byteAt(i);
-    store.transfer(new ByteArrayInputStream(head), store.partial(name), 0, -1,
-        (chunk, written) -> {}, new RateLimiter(0));
-    store.writeMeta(store.newState(base + "/file.bin", name, DemoServer.ETAG, null,
-        DemoServer.FULL_SIZE, null, 1000));
-
-    try (JdkDownloadClient client = new JdkDownloadClient(Duration.ofSeconds(10));
-      DownloadResponse response = client.open(new DownloadRequest(
-          URI.create(base + "/file.bin"), 1000, DemoServer.ETAG, Duration.ofSeconds(20)))) {
-      check(response.partial(), "resume must return 206");
-      store.transfer(response.body(), store.partial(name), 1000, DemoServer.FULL_SIZE - 1000,
-          (chunk, written) -> {}, new RateLimiter(0));
-    }
-    Path finalFile = store.finalize(name, DemoServer.FULL_SIZE, Optional.of(expected(DemoServer.FULL_SIZE)));
-    eq(ChecksumVerifier.sha256(finalFile), expected(DemoServer.FULL_SIZE));
-  }
-
-  private static void testManager(String base, Path dir) throws Exception {
-    Config config = new Config();
-    config.downloadDir(dir.resolve("managed"));
-    config.maxRetries(0);
-    ConfigRepository repository = new ConfigRepository(dir.resolve("manager-config.properties"));
-    DownloadManager manager = new DownloadManager(config, repository, dir.resolve("manager-state"));
-    try {
-      String sum = expected(DemoServer.FULL_SIZE);
-      DownloadTask task = manager.add(URI.create(base + "/file.bin"),
-          Optional.of(sum), Optional.of("managed.bin"));
-      eq(task.filename(), "managed.bin");
-      manager.start(task.id());
-      waitUntil(() -> manager.status(task.id()).orElseThrow().state() == DownloadState.COMPLETED,
-          30_000, "download did not complete");
-      Path file = config.downloadDir().resolve("managed.bin");
-      check(Files.exists(file), "final file missing");
-      eq(ChecksumVerifier.sha256(file), sum);
-    } finally {
-      manager.shutdown();
-    }
-  }
-
-  private static void testRestart(String base, Path dir) throws Exception {
-    Config config = new Config();
-    config.downloadDir(dir.resolve("restart"));
-    config.maxRetries(0);
-    ConfigRepository repository = new ConfigRepository(dir.resolve("restart-config.properties"));
-    Path state = dir.resolve("restart-state");
-
-    DownloadTask first;
-    DownloadManager before = new DownloadManager(config, repository, state);
-    try {
-      first = before.add(URI.create(base + "/file.bin"), Optional.empty(), Optional.of("persist.bin"));
-      check(Files.exists(config.downloadDir().resolve("persist.bin.meta")),
-          "meta sidecar written on add");
-    } finally {
-      before.shutdown();
+        System.out.println();
+        System.out.println(passed + " passed, " + failed + " failed");
+        if (failed > 0) {
+            System.exit(1);
+        }
     }
 
-    DownloadManager after = new DownloadManager(config, repository, state);
-    try {
-      check(after.size() == 1, "unfinished download should be restored, got " + after.size());
-      TaskView restored = after.list().get(0);
-      eq(restored.id(), first.id());
-      eq(restored.filename(), "persist.bin");
-      eq(restored.state(), DownloadState.QUEUED);
-    } finally {
-      after.shutdown();
+    private static void run(String name, Case test) {
+        try {
+            test.run();
+            passed++;
+            System.out.println("PASS  " + name);
+        } catch (Throwable t) {
+            failed++;
+            System.out.println("FAIL  " + name + ": " + t);
+            t.printStackTrace(System.out);
+        }
     }
 
-    // A partial file with saved progress must come back as PAUSED at that offset.
-    FileStore store = new FileStore(config.downloadDir());
-    String name = "paused.bin";
-    byte[] head = new byte[2048];
-    for (int i = 0; i < head.length; i++) head[i] = DemoServer.byteAt(i);
-    store.transfer(new ByteArrayInputStream(head), store.partial(name), 0, -1,
-        (chunk, written) -> {}, new RateLimiter(0));
-    store.writeMeta(store.newState(9, base + "/file.bin", name, DemoServer.ETAG, null,
-        DemoServer.FULL_SIZE, null, "PAUSED", 2048));
+    // ------------------------------------------------------------------ units
 
-    DownloadManager resumed = new DownloadManager(config, repository, state);
-    try {
-      TaskView task = resumed.status(9).orElseThrow();
-      eq(task.state(), DownloadState.PAUSED);
-      eq(task.bytes(), 2048L);
-      eq(resumed.size(), 2);
-    } finally {
-      resumed.shutdown();
-    }
-  }
-
-  /** A .part larger than the saved offset must be truncated, not appended after. */
-  private static void testResumeGap(String base, Path dir) throws Exception {
-    Config config = new Config();
-    config.downloadDir(dir.resolve("gap"));
-    config.maxRetries(0);
-    ConfigRepository repository = new ConfigRepository(dir.resolve("gap-config.properties"));
-    String sum = expected(DemoServer.FULL_SIZE);
-    String name = "gap.bin";
-
-    FileStore store = new FileStore(config.downloadDir());
-    byte[] head = new byte[1000];
-    for (int i = 0; i < head.length; i++) head[i] = DemoServer.byteAt(i);
-    store.transfer(new ByteArrayInputStream(head), store.partial(name), 0, -1,
-        (chunk, written) -> {}, new RateLimiter(0));
-    // The sidecar claims 500 bytes even though the .part holds 1000.
-    store.writeMeta(store.newState(7, base + "/file.bin", name, DemoServer.ETAG, null,
-        DemoServer.FULL_SIZE, sum, "PAUSED", 500));
-
-    DownloadManager manager = new DownloadManager(config, repository, dir.resolve("gap-state"));
-    try {
-      manager.start(7);
-      waitUntil(() -> manager.status(7).orElseThrow().state() == DownloadState.COMPLETED,
-          30_000, "resume after offset mismatch did not complete");
-      Path file = config.downloadDir().resolve(name);
-      eq(ChecksumVerifier.sha256(file), sum);
-    } finally {
-      manager.shutdown();
-    }
-  }
-
-  /** Removing a download must also remove its sidecar so it does not come back. */
-  private static void testRemovePersists(String base, Path dir) throws Exception {
-    Config config = new Config();
-    config.downloadDir(dir.resolve("removed"));
-    config.maxRetries(0);
-    ConfigRepository repository = new ConfigRepository(dir.resolve("removed-config.properties"));
-    Path state = dir.resolve("removed-state");
-
-    DownloadManager before = new DownloadManager(config, repository, state);
-    int id;
-    try {
-      id = before.add(URI.create(base + "/file.bin"), Optional.empty(),
-          Optional.of("removed.bin")).id();
-      check(before.remove(id), "remove should succeed");
-      eq(before.size(), 0);
-    } finally {
-      before.shutdown();
+    private static void testBytes() {
+        eq(Util.bytes(0), "0 B");
+        eq(Util.bytes(1536), "1.5 KB");
+        eq(Util.bytes(-1), "--");
+        eq(Util.percent(50, 100), " 50%");
+        eq(Util.percent(5, -1), "  --");
     }
 
-    DownloadManager after = new DownloadManager(config, repository, state);
-    try {
-      eq(after.size(), 0);
-      check(after.status(id).isEmpty(), "removed download was restored after restart");
-    } finally {
-      after.shutdown();
+    private static void testUrl() {
+        check(Util.validUrl("https://example.com/a?b=1"), "https URL rejected");
+        check(!Util.validUrl("ftp://example.com"), "ftp should be rejected");
+        check(!Util.validUrl("hello world"), "whitespace should be rejected");
+        check(!Util.validUrl("https://"), "empty host should be rejected");
     }
-  }
 
-  /** Two adds with the same desired name must not share a file. */
-  private static void testNameReservation(String base, Path dir) throws Exception {
-    Config config = new Config();
-    config.downloadDir(dir.resolve("names"));
-    config.maxRetries(0);
-    ConfigRepository repository = new ConfigRepository(dir.resolve("names-config.properties"));
-    DownloadManager manager = new DownloadManager(config, repository, dir.resolve("names-state"));
-    try {
-      DownloadTask first = manager.add(URI.create(base + "/file.bin"), Optional.empty(),
-          Optional.of("dup.bin"));
-      DownloadTask second = manager.add(URI.create(base + "/file.bin"), Optional.empty(),
-          Optional.of("dup.bin"));
-      eq(first.filename(), "dup.bin");
-      eq(second.filename(), "dup-1.bin");
-    } finally {
-      manager.shutdown();
+    private static void testNames() {
+        eq(Util.safeName("../../etc/passwd"), "passwd");
+        eq(Util.safeName("a<b>c:d"), "a_b_c_d");
+        eq(Util.safeName("CON"), "_CON");
+        eq(Util.safeName("console.txt"), "console.txt");
+        eq(Util.nameFromDisposition("attachment; filename=\"my file.zip\"").orElse(""),
+                "my file.zip");
+        eq(Util.nameFromDisposition("attachment; filename*=UTF-8''caf%C3%A9.zip").orElse(""),
+                "café.zip");
     }
-  }
 
-  /** finalize must never clobber an existing user file. */
-  private static void testFinalizeNoOverwrite(Path dir) throws Exception {
-    FileStore store = new FileStore(dir.resolve("no-overwrite"));
-    String name = "keep.bin";
-    byte[] userData = "user data".getBytes(StandardCharsets.UTF_8);
-    Files.write(store.target(name), userData);
-    byte[] part = new byte[4];
-    store.transfer(new ByteArrayInputStream(part), store.partial(name), 0, -1,
-        (chunk, written) -> {}, new RateLimiter(0));
-    boolean refused = false;
-    try {
-      store.finalize(name, -1, Optional.empty());
-    } catch (java.io.IOException e) {
-      refused = true;
+    private static void testParser() {
+        CommandParser parser = new CommandParser();
+        Command add = parser.parse("add http://example.com/x --name y");
+        eq(add.verb(), Command.Verb.ADD);
+        eq(add.args().get(1), "y");
+        eq(parser.parse("pause all").first(), "all");
+        check(parser.parse("cancel 2 --delete").deletePartial(), "--delete flag");
+        check(parser.parse("bogus").verb() == Command.Verb.UNKNOWN, "unknown command");
+        check(parser.parse("# a comment") == null, "comment should be ignored");
+        check(parser.parse("start notanumber").verb() == Command.Verb.UNKNOWN,
+                "bad id should be rejected");
     }
-    check(refused, "finalize overwrote an existing file");
-    eq(Files.readString(store.target(name)), "user data");
-  }
 
-  private static void testConcurrency(String base, Path dir) throws Exception {
-    Config config = new Config();
-    config.downloadDir(dir.resolve("concurrent"));
-    config.maxConcurrent(2);
-    config.maxRetries(0);
-    ConfigRepository repository = new ConfigRepository(dir.resolve("concurrent-config.properties"));
-    DownloadManager manager = new DownloadManager(config, repository, dir.resolve("concurrent-state"));
-    try {
-      for (int i = 0; i < 5; i++) {
-        DownloadTask task = manager.add(URI.create(base + "/file.bin"),
-            Optional.empty(), Optional.of("parallel-" + i + ".bin"));
-        manager.start(task.id());
-      }
-      long deadline = System.currentTimeMillis() + 5_000;
-      while (System.currentTimeMillis() < deadline) {
-        check(manager.activeCount() <= 2, "concurrency limit exceeded: " + manager.activeCount());
-        if (manager.list().stream().allMatch(t -> t.state() == DownloadState.COMPLETED)) break;
-        Thread.sleep(25);
-      }
-      waitUntil(() -> manager.list().stream().allMatch(t -> t.state() == DownloadState.COMPLETED),
-          60_000, "parallel downloads did not finish");
-    } finally {
-      manager.shutdown();
+    // -------------------------------------------------------------- file store
+
+    private static void testStore(Path temp) throws Exception {
+        FileStore store = new FileStore(temp.resolve("store"));
+        byte[] data = new byte[4096];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) i;
+        }
+        long written = store.transfer(new ByteArrayInputStream(data),
+                store.partial("round.bin"), 0, (chunk, total) -> {
+                });
+        eq(written, (long) data.length);
+
+        store.writeMeta(new FileStore.ResumeState(3, "http://x/f",
+                store.target("round.bin").toString(), store.partial("round.bin").toString(),
+                written, "etag", null, data.length, "PAUSED", java.time.Instant.now()));
+        FileStore.ResumeState meta = store.readMeta("round.bin").orElseThrow();
+        eq(meta.bytesWritten(), (long) data.length);
+        eq(meta.etag(), "etag");
+
+        Path done = store.finish("round.bin", data.length);
+        eq(Files.size(done), (long) data.length);
+        check(store.readMeta("round.bin").isEmpty(), "meta should be deleted after finish");
     }
-  }
 
-  private static void waitUntil(BooleanSupplier condition, long timeoutMillis, String message)
-      throws InterruptedException {
-    long deadline = System.currentTimeMillis() + timeoutMillis;
-    while (!condition.getAsBoolean() && System.currentTimeMillis() < deadline) {
-      Thread.sleep(50);
+    // ------------------------------------------------------------------- HTTP
+
+    private static void testProbe(String base) throws Exception {
+        try (HttpDownloadClient http = new HttpDownloadClient(Duration.ofSeconds(10))) {
+            HttpDownloadClient.Metadata meta = http.probe(URI.create(base + "/file.bin"));
+            eq(meta.length(), DemoServer.FULL_SIZE);
+            check(meta.ranges(), "Accept-Ranges not detected");
+            eq(meta.filename(), "demo-package.bin");
+            eq(meta.etag(), DemoServer.ETAG);
+        }
     }
-    check(condition.getAsBoolean(), message);
-  }
 
-  private static String expected(long size) throws Exception {
-    MessageDigest digest = MessageDigest.getInstance("SHA-256");
-    for (long i = 0; i < size; i++) digest.update(DemoServer.byteAt(i));
-    return hex(digest.digest());
-  }
-
-  private static String hex(byte[] bytes) {
-    StringBuilder sb = new StringBuilder(bytes.length * 2);
-    for (byte b : bytes) sb.append(String.format("%02x", b & 0xff));
-    return sb.toString();
-  }
-
-  private static void check(boolean condition, String message) {
-    if (!condition) throw new AssertionError(message);
-  }
-
-  private static void eq(Object actual, Object expected) {
-    if (!Objects.equals(actual, expected)) {
-      throw new AssertionError("expected <" + expected + "> but was <" + actual + ">");
+    private static void testDownload(String base, Path temp) throws Exception {
+        FileStore store = new FileStore(temp.resolve("download"));
+        try (HttpDownloadClient http = new HttpDownloadClient(Duration.ofSeconds(10));
+                HttpDownloadClient.Response response = http.open(HttpDownloadClient.Request
+                        .plain(URI.create(base + "/file.bin"), Duration.ofSeconds(20)))) {
+            long written = store.transfer(response.body(), store.partial("full.bin"), 0,
+                    (chunk, total) -> {
+                    });
+            eq(written, DemoServer.FULL_SIZE);
+        }
+        Path done = store.finish("full.bin", DemoServer.FULL_SIZE);
+        eq(Files.size(done), DemoServer.FULL_SIZE);
     }
-  }
+
+    private static void testRange(String base, Path temp) throws Exception {
+        FileStore store = new FileStore(temp.resolve("range"));
+        String name = "resume.bin";
+        byte[] head = new byte[1000];
+        for (int i = 0; i < head.length; i++) {
+            head[i] = DemoServer.byteAt(i);
+        }
+        store.transfer(new ByteArrayInputStream(head), store.partial(name), 0, (chunk, total) -> {
+        });
+
+        try (HttpDownloadClient http = new HttpDownloadClient(Duration.ofSeconds(10));
+                HttpDownloadClient.Response response = http.open(new HttpDownloadClient.Request(
+                        URI.create(base + "/file.bin"), 1000, DemoServer.ETAG,
+                        Duration.ofSeconds(20)))) {
+            check(response.partial(), "expected 206 Partial Content");
+            eq(HttpDownloadClient.startOf(response.contentRange()), 1000L);
+            eq(HttpDownloadClient.totalOf(response.contentRange()), DemoServer.FULL_SIZE);
+            store.transfer(response.body(), store.partial(name), 1000, (chunk, total) -> {
+            });
+        }
+
+        Path done = store.finish(name, DemoServer.FULL_SIZE);
+        byte[] all = Files.readAllBytes(done);
+        for (int i = 0; i < all.length; i++) {
+            if (all[i] != DemoServer.byteAt(i)) {
+                throw new AssertionError("byte mismatch at " + i);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- manager
+
+    private static void testManager(String base, Path temp) throws Exception {
+        Config config = new Config();
+        config.downloadDir(temp.resolve("managed"));
+        config.maxConcurrent(2);
+        config.maxRetries(0);
+        DownloadManager manager = new DownloadManager(config);
+        try {
+            DownloadTask task = manager.add(URI.create(base + "/file.bin"),
+                    Optional.of("managed.bin"));
+            eq(task.filename(), "managed.bin");
+            manager.start(task.id());
+            waitUntil(() -> manager.status(task.id()).orElseThrow().state()
+                    == DownloadState.COMPLETED, 30_000, "download did not complete");
+            check(Files.exists(config.downloadDir().resolve("managed.bin")), "final file missing");
+        } finally {
+            manager.shutdown();
+        }
+    }
+
+    private static void testRestart(String base, Path temp) throws Exception {
+        Config config = new Config();
+        config.downloadDir(temp.resolve("restart"));
+        config.maxRetries(0);
+
+        int id;
+        DownloadManager first = new DownloadManager(config);
+        try {
+            DownloadTask task = first.add(URI.create(base + "/file.bin"),
+                    Optional.of("persist.bin"));
+            id = task.id();
+            check(Files.exists(config.downloadDir().resolve("persist.bin.meta")),
+                    "meta sidecar should be written on add");
+        } finally {
+            first.shutdown();
+        }
+
+        DownloadManager second = new DownloadManager(config);
+        try {
+            eq((long) second.list().size(), 1L);
+            DownloadTask.View view = second.list().get(0);
+            eq(view.id(), id);
+            eq(view.filename(), "persist.bin");
+            eq(view.state(), DownloadState.QUEUED);
+        } finally {
+            second.shutdown();
+        }
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    private static void waitUntil(BooleanSupplier condition, long timeoutMillis, String message)
+            throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMillis;
+        while (!condition.getAsBoolean() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50);
+        }
+        check(condition.getAsBoolean(), message);
+    }
+
+    private static void cleanup(Path folder) {
+        try (Stream<Path> paths = Files.walk(folder)) {
+            paths.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (Exception ignored) {
+                    // best effort
+                }
+            });
+        } catch (Exception ignored) {
+            // best effort
+        }
+    }
+
+    private static void check(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message);
+        }
+    }
+
+    private static void eq(Object actual, Object expected) {
+        if (!java.util.Objects.equals(actual, expected)) {
+            throw new AssertionError("expected <" + expected + "> but was <" + actual + ">");
+        }
+    }
 }
