@@ -156,10 +156,12 @@ down. No internet connection required; everything goes into a temporary folder.
 java TestRunner.java
 ```
 
-17 checks pass: formatting, sanitisation, URL validation, range parsing, retry
+22 checks pass: formatting, sanitisation, URL validation, range parsing, retry
 backoff, SHA-256, command parsing, config/resume persistence, HTTP probing, full
 download, range download, status classification, `.part` resume + checksum, full
-manager lifecycle, restore-after-restart, and the concurrency limit. Integration tests use the JDK's
+manager lifecycle, restore-after-restart, resume after an offset mismatch,
+remove-not-resurrected, unique name reservation, no-overwrite finalisation,
+locale independence, and the concurrency limit. Integration tests use the JDK's
 `HttpServer`, so they are offline and dependency-free.
 
 ---

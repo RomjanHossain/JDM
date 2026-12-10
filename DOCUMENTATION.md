@@ -38,7 +38,7 @@ plain `javac --release 21` build plus the `java Main.java` source launcher is us
 | §10 Reliability | Status classification, disk-space check, atomic move, timeouts, no swallowed exceptions | Predictable failure behaviour |
 | §11 Terminal UI | Simple list UI: `a`/arrows/`j k`/Enter/`p`/`x`/`d`/`q`, one-line messages, automatic refresh, line-mode fallback | User asked for a simple UI, no "loading" animation |
 | §12 Storage | `~/.local/share/jdm/{config.properties,history.tsv}` plus `.part`/`.meta` beside downloads | Portable, inspectable state |
-| §13 Testing | `TestRunner`: unit + `HttpServer` integration + manager lifecycle + concurrency | 17/17 passing, offline |
+| §13 Testing | `TestRunner`: unit + `HttpServer` integration + manager lifecycle + concurrency | 22/22 passing, offline |
 | §14 Build | `javac --release 21` via `scripts/build.sh`; primary entry `java Main.java` | Maven unavailable; proposal allows plain `javac` |
 | §16 Deliverables | Sources, scripts, JAR option, README, this report, sample config, tests, demo | All delivered |
 
@@ -226,19 +226,20 @@ All paths come from `Path.resolve()` and configurable directories.
 
 ```text
 PASS  ByteFormatter, FilenameSanitizer, UrlValidator, RangeSupport,
-      RetryPolicy, ChecksumVerifier, CommandParser, Config persistence,
-      ResumeState round-trip, HTTP probe, HTTP full download,
+      RetryPolicy, ChecksumVerifier, CommandParser, Locale independence,
+      Config persistence, ResumeState round-trip, HTTP probe, HTTP full download,
       HTTP range download, HTTP error classification,
       FileStore resume + checksum, Manager end-to-end, Restart persistence,
-      Concurrency limit
+      Resume offset mismatch, Remove persists, Name reservation,
+      Finalize no overwrite, Concurrency limit
 
-17 passed, 0 failed
+22 passed, 0 failed
 ```
 
 The demo added three files from the local server, paused #1 at 70 %, resumed it,
 and watched it continue to 100 %; all three finalised. After the UI rewrite the
 keyboard path was exercised through a pseudo-terminal (`a` → URL → Enter adds a
-row with `>` selected), and `java TestRunner.java` passed 17/17 including a
+row with `>` selected), and `java TestRunner.java` passed 22/22 including a
 restart-persistence test.
 
 | Symptom | Root cause | Fix |
@@ -283,7 +284,7 @@ restart-persistence test.
 ## 11. Demonstration
 
 ```bash
-java TestRunner.java      # 17 checks
+java TestRunner.java      # 22 checks
 bash demo.sh              # offline, scripted, no internet
 java Main.java            # interactive keyboard UI
 ```
